@@ -1,52 +1,54 @@
 <#
 .SYNOPSIS
-    Checks the status of Windows Recall feature and related AI data analysis settings.
+    Disables Windows Recall and its related AI data analysis policies.
 
 .DESCRIPTION
-    This script examines the Windows Recall feature configuration by checking:
-    1. The Windows Optional Feature state for 'Recall'
-    2. The AllowRecallEnablement registry policy setting
-    3. The DisableAIDataAnalysis registry policy setting
-    
-    Windows Recall is a feature that captures screenshots and uses AI to analyze user activity
-    for searchable history. This script helps determine if these privacy-sensitive features
-    are properly disabled.
+    Checks and, when necessary, disables the Recall optional feature and sets
+    AllowRecallEnablement to 0 and DisableAIDataAnalysis to 1 (DWORD).
+    The report includes previous and current values, the target, and whether
+    each setting was already targeted, updated, pending a restart, or failed.
+    Setting DisableAIDataAnalysis to 1 can delete existing Recall snapshots.
 
-.PARAMETER None
-    This script does not accept any parameters.
+.PARAMETER OutputPath
+    Internal use only. Set automatically when the script relaunches itself elevated so the
+    JSON result can be relayed back to the original (non-elevated) session.
 
 .INPUTS
     None. You cannot pipe objects to this script.
 
 .OUTPUTS
     System.String
-    Returns a JSON string containing the compliance summary with the following properties:
-    - "Windows Recall Feature": Status of the Windows Optional Feature (Enabled/Disabled)
-    - "Windows Recall AllowRecallEnablement": Registry policy status (Enabled/Disabled)
-    - "Windows Recall DisableAIDataAnalysis": AI data analysis policy status (Enabled/Disabled)
+    Returns a JSON report with Previous, Target, Current, Status, and Error
+    fields for the Recall feature and both policy values.
 
 .NOTES
     - Requires administrative privileges to read registry keys and Windows Optional Features
+    - If the session is not elevated, the script requests UAC consent and relaunches itself
+      as Administrator, then relays the elevated JSON result back to the caller
     - Registry keys checked:
       * HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsAI\AllowRecallEnablement
       * HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsAI\DisableAIDataAnalysis
-    - For privacy compliance, all three settings should show "Disabled" for the feature
-      and "Enabled" for the DisableAIDataAnalysis policy
+    - The report verifies registry values, not effective policy. A restart may
+      be required for policy changes or for the Recall feature update.
 
 .EXAMPLE
     PS C:\> .\0438_Check_Disable_recall.ps1
-    {"Windows Recall Feature":"Disabled","Windows Recall AllowRecallEnablement":"Disabled","Windows Recall DisableAIDataAnalysis":"Enabled"}
+    Checks and enforces the targets, then prints a JSON report.
 
 .EXAMPLE
     PS C:\> .\0438_Check_Disable_recall.ps1 | ConvertFrom-Json
 
-    Windows Recall Feature                 : Disabled
-    Windows Recall AllowRecallEnablement   : Disabled  
-    Windows Recall DisableAIDataAnalysis   : Enabled
+    Converts the JSON report into a PowerShell object.
 
 .LINK
     https://support.microsoft.com/en-us/windows/retrace-your-steps-with-recall-aa03f8a0-a78b-4b3e-b0a1-2eb8ac48701c
 #>
+
+[CmdletBinding()]
+param(
+    [Parameter(DontShow)]
+    [string]$OutputPath
+)
 
 function Test-IsAdministrator {
     $currentUser = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -54,53 +56,155 @@ function Test-IsAdministrator {
     return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 }
 
+function Write-RecallReport {
+    param([string]$Json)
+
+    $report = $Json | ConvertFrom-Json -ErrorAction Stop
+    foreach ($entry in $report.PSObject.Properties) {
+        if ($entry.Value.Status -eq 'Failed') {
+            Write-Warning "$($entry.Name): $($entry.Value.Error)"
+        }
+    }
+    $Json
+}
+
+function Invoke-ElevatedSelf {
+    Write-Host '[0438_Check_Disable_recall] Administrative privileges are required. Requesting elevation through UAC...'
+
+    $executableName = if ($PSVersionTable.PSEdition -eq 'Core') { 'pwsh.exe' } else { 'powershell.exe' }
+    $powerShellExecutable = Join-Path $PSHOME $executableName
+    $resultFile = Join-Path ([IO.Path]::GetTempPath()) ('0438_Check_Disable_recall_{0}.json' -f [guid]::NewGuid().ToString('N'))
+
+    try {
+        $elevatedProcess = Start-Process -FilePath $powerShellExecutable `
+            -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" -OutputPath `"$resultFile`"" `
+            -Verb RunAs -Wait -PassThru -ErrorAction Stop
+    }
+    catch {
+        Write-Error "Administrator elevation failed or was cancelled: $($_.Exception.Message)"
+        return
+    }
+
+    try {
+        if ($elevatedProcess.ExitCode -ne 0) {
+            Write-Error "The elevated check failed with exit code $($elevatedProcess.ExitCode)."
+            return
+        }
+        if (-not (Test-Path -LiteralPath $resultFile)) {
+            Write-Error 'The elevated check did not return a result.'
+            return
+        }
+        $json = Get-Content -LiteralPath $resultFile -Raw -ErrorAction Stop
+        Write-RecallReport -Json $json
+    }
+    finally {
+        Remove-Item -LiteralPath $resultFile -Force -ErrorAction SilentlyContinue
+    }
+}
+
 if (-not (Test-IsAdministrator)) {
-    Write-Error 'Administrative privileges are required. Re-run this script from an elevated PowerShell session.'
+    Invoke-ElevatedSelf
     return
 }
 
-$complianceSummary = New-Object -TypeName PSObject
+$featureReport = [ordered]@{
+    Previous = 'Unknown'
+    Target = 'Disabled'
+    Current = 'Unknown'
+    Status = 'Failed'
+    Error = $null
+}
 try {
-    $featureRecall = Get-WindowsOptionalFeature -Online -FeatureName 'Recall'
-    $featureState = $featureRecall.State
+    $featureState = (Get-WindowsOptionalFeature -Online -FeatureName 'Recall' -ErrorAction Stop).State.ToString()
+    $featureReport.Previous = $featureState
+    $featureReport.Current = $featureState
+    if ($featureState -in @('Disabled', 'DisabledWithPayloadRemoved')) {
+        $featureReport.Status = 'Already as targeted'
+    }
+    elseif ($featureState -eq 'DisablePending') {
+        $featureReport.Status = 'Restart required'
+    }
+    elseif ($featureState -eq 'Enabled') {
+        $featureReport.Current = 'Unknown'
+        $result = Disable-WindowsOptionalFeature -Online -FeatureName 'Recall' -NoRestart -ErrorAction Stop
+        $featureReport.Current = (Get-WindowsOptionalFeature -Online -FeatureName 'Recall' -ErrorAction Stop).State.ToString()
+        if ($featureReport.Current -eq 'DisablePending' -or
+            ($result.RestartNeeded -and $featureReport.Current -in @('Disabled', 'DisabledWithPayloadRemoved'))) {
+            $featureReport.Status = 'Updated; restart required'
+        }
+        elseif ($featureReport.Current -in @('Disabled', 'DisabledWithPayloadRemoved')) {
+            $featureReport.Status = 'Updated'
+        }
+        else {
+            throw "Verification failed: Recall is $($featureReport.Current), not Disabled."
+        }
+    }
+    else {
+        throw "Cannot safely disable Recall while its feature state is '$featureState'."
+    }
 }
 catch {
-    Write-Warning 'Unable to query the Windows Recall optional feature. Ensure this session is elevated and DISM is available.'
-    $featureState = $null
+    $featureReport.Error = $_.Exception.Message
 }
 
-if ($featureState -eq 'Enabled') {
-    $complianceSummary | Add-Member -MemberType NoteProperty -Name 'Windows Recall Feature' -Value 'Enabled'
-}
-elseif ($featureState -eq 'Disabled') {
-    $complianceSummary | Add-Member -MemberType NoteProperty -Name 'Windows Recall Feature' -Value 'Disabled'
-}
-else {
-    $complianceSummary | Add-Member -MemberType NoteProperty -Name 'Windows Recall Feature' -Value 'Unknown (requires elevation)'
+function Set-RecallPolicy {
+    param([string]$Name, [int]$Target)
+
+    $path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsAI'
+    $policy = [ordered]@{
+        Previous = 'Unknown'
+        Target = "$Target (DWORD)"
+        Current = 'Unknown'
+        Status = 'Failed'
+        Error = $null
+    }
+    try {
+        if (-not (Test-Path -LiteralPath $path -ErrorAction Stop)) {
+            New-Item -Path $path -Force -ErrorAction Stop | Out-Null
+        }
+        $key = Get-Item -LiteralPath $path -ErrorAction Stop
+        if ($key.GetValueNames() -contains $Name) {
+            $value = $key.GetValue($Name)
+            $kind = $key.GetValueKind($Name)
+            $policy.Previous = "$value ($kind)"
+        }
+        else {
+            $value = $null
+            $kind = $null
+            $policy.Previous = 'Not configured'
+        }
+        $policy.Current = $policy.Previous
+        if ($kind -eq [Microsoft.Win32.RegistryValueKind]::DWord -and $value -eq $Target) {
+            $policy.Status = 'Already as targeted'
+        }
+        else {
+            $policy.Current = 'Unknown'
+            New-ItemProperty -Path $path -Name $Name -Value $Target -PropertyType DWord -Force -ErrorAction Stop | Out-Null
+            $key = Get-Item -LiteralPath $path -ErrorAction Stop
+            $value = $key.GetValue($Name)
+            $kind = $key.GetValueKind($Name)
+            $policy.Current = "$value ($kind)"
+            if ($kind -ne [Microsoft.Win32.RegistryValueKind]::DWord -or $value -ne $Target) {
+                throw "Verification failed: expected $Target (DWORD), got $($policy.Current)."
+            }
+            $policy.Status = 'Updated'
+        }
+    }
+    catch {
+        $policy.Error = $_.Exception.Message
+    }
+    [pscustomobject]$policy
 }
 
-if ((Get-Item 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsAI\' -ErrorAction Ignore).Property -contains 'AllowRecallEnablement') {
-    if ((Get-ItemPropertyValue -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsAI\' -Name 'AllowRecallEnablement') -eq 0) {
-        $complianceSummary | Add-Member -MemberType NoteProperty -Name 'Windows Recall AllowRecallEnablement' -Value 'Disabled'
-    }
-    else {
-        $complianceSummary | Add-Member -MemberType NoteProperty -Name 'Windows Recall AllowRecallEnablement' -Value 'Enabled'
-    }
+$report = [ordered]@{
+    'Windows Recall Feature' = [pscustomobject]$featureReport
+    'Windows Recall AllowRecallEnablement' = Set-RecallPolicy -Name 'AllowRecallEnablement' -Target 0
+    'Windows Recall DisableAIDataAnalysis' = Set-RecallPolicy -Name 'DisableAIDataAnalysis' -Target 1
 }
-else {
-    $complianceSummary | Add-Member -MemberType NoteProperty -Name 'Windows Recall AllowRecallEnablement' -Value 'Enabled'
+$json = $report | ConvertTo-Json -Depth 4
+
+if ($OutputPath) {
+    Set-Content -LiteralPath $OutputPath -Value $json -Encoding UTF8 -ErrorAction Stop
 }
 
-if ((Get-Item 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsAI\' -ErrorAction Ignore).Property -contains 'DisableAIDataAnalysis') {
-    if ((Get-ItemPropertyValue -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsAI\' -Name 'DisableAIDataAnalysis') -eq 1) {
-        $complianceSummary | Add-Member -MemberType NoteProperty -Name 'Windows Recall DisableAIDataAnalysis' -Value 'Enabled'
-    }
-    else {
-        $complianceSummary | Add-Member -MemberType NoteProperty -Name 'Windows Recall DisableAIDataAnalysis' -Value 'Disabled'
-    }
-}
-else {
-    $complianceSummary | Add-Member -MemberType NoteProperty -Name 'Windows Recall DisableAIDataAnalysis' -Value 'Disabled'
-}
-
-return $complianceSummary | ConvertTo-Json -Compress
+Write-RecallReport -Json $json
